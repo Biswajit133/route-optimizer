@@ -4,10 +4,11 @@ SQL: hscphlebobackend/runner/sql/2026-12-16_runner_ai_features_hsc.sql. Column m
 or any DB error = off, the same as the CRM, which hides the feature until it is on.
 """
 
-import os
+import time
 
-import pymysql
 from flask import jsonify
+
+import db_pool
 
 COLUMNS = {
     'runner_delay_alert_feature': 'Delay alert',
@@ -17,26 +18,35 @@ COLUMNS = {
 }
 
 
+_cache = {}  # (customer_id, column) -> (on, time read)
+CACHE_SECONDS = 60
+
+
 def feature_on(customer_id, column):
+    """Old: opened a new connection to the hsc DB on every call (~1.5 s). Now reads
+    `<hsc>`.customers through the kept-open runner connection (same DB host) and keeps
+    the answer for 60 s, so a console switch takes effect within a minute."""
     if column not in COLUMNS:
         return False
-    conn = None
+    key = (int(customer_id or 0), column)
+    hit = _cache.get(key)
+    if hit and time.time() - hit[1] < CACHE_SECONDS:
+        return hit[0]
     try:
-        conn = pymysql.connect(
-            host=os.environ['DB_HOST'], port=int(os.environ.get('DB_PORT', 3306)),
-            user=os.environ['DB_USER'], password=os.environ['DB_PASSWORD'],
-            database=os.environ['DB_NAME'], cursorclass=pymysql.cursors.DictCursor, connect_timeout=10,
-        )
+        conn = db_pool.runner_conn()
         with conn.cursor() as cur:
-            cur.execute('select `%s` v from customers where id = %%s' % column, (customer_id,))
+            cur.execute(
+                'select `%s` v from `%s`.customers where id = %%s' % (column, db_pool.main_db_name()),
+                (customer_id,),
+            )
             row = cur.fetchone()
-        return bool(row and int(row['v'] or 0) == 1)
+        on = bool(row and int(row['v'] or 0) == 1)
     except Exception as e:  # noqa: BLE001 - missing column / DB down = off
         print('runner feature check (%s) failed: %r' % (column, e))
-        return False
-    finally:
-        if conn:
-            conn.close()
+        db_pool.drop()
+        return False  # not cached: try again next call
+    _cache[key] = (on, time.time())
+    return on
 
 
 def feature_off_response(column):

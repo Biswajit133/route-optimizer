@@ -21,10 +21,11 @@ from datetime import date as date_cls, datetime
 
 from flask import Blueprint, jsonify, request
 
+import db_pool
 from runner_features import feature_off_response, feature_on
 
 from runner_task_assignment import (
-    IST, ROAD_FACTOR, customer_id_from_token, hm_to_min, placeholders, runner_db, runner_name,
+    IST, ROAD_FACTOR, customer_id_from_token, hm_to_min, runner_name,
 )
 
 bp = Blueprint('runner_performance', __name__)
@@ -56,81 +57,76 @@ def performance(conn, customer_id, d_from, d_to):
             }
         return rows[rid]
 
+    # tasks + their stops in one round trip (Old: tasks, then stops in 1000-id chunks).
+    # One row per stop; a task with no stops comes once with s_task_id NULL.
     cur.execute(
-        """select id, runner_id, date, live_status from tasks
-            where client_id = %s and deletedAt is null and runner_id > 0 and date between %s and %s""",
+        """select t.id, t.runner_id, t.date, t.live_status,
+                  l.task_id s_task_id, l.status s_status, l.scheduled_time, l.reached,
+                  l.packet_collected, l.packet_delivered
+             from tasks t
+             left join task_locations l on l.task_id = t.id and l.deletedAt is null
+            where t.client_id = %s and t.deletedAt is null and t.runner_id > 0
+              and t.date between %s and %s""",
         (customer_id, d_from, d_to),
     )
-    tasks = cur.fetchall()
     task_runner = {}
     task_done = set()
-    for t in tasks:
-        rid = int(t['runner_id'])
-        r = row(rid)
-        r['tasks'] += 1
-        r['task_days'].add(str(t['date']))
-        task_runner[int(t['id'])] = rid
-        if (t.get('live_status') or '') == 'Completed':
-            r['tasks_done'] += 1
-            task_done.add(int(t['id']))
+    packets = {}
+    for s in cur.fetchall():
+        tid = int(s['id'])
+        rid = int(s['runner_id'])
+        if tid not in task_runner:  # first row of this task
+            task_runner[tid] = rid
+            r = row(rid)
+            r['tasks'] += 1
+            r['task_days'].add(str(s['date']))
+            if (s.get('live_status') or '') == 'Completed':
+                r['tasks_done'] += 1
+                task_done.add(tid)
+        if s.get('s_task_id') is None:
+            continue
+        r = rows[rid]
+        if (s.get('s_status') or '').strip().lower() in DONE:
+            r['stops_done'] += 1
+        sched = hm_to_min(s.get('scheduled_time'))
+        if s.get('reached') and sched is not None:
+            reached = s['reached'].hour * 60 + s['reached'].minute
+            late = max(0, reached - sched)
+            r['timed_stops'] += 1
+            r['late_sum'] += late
+            if reached <= sched + ON_TIME_MIN:
+                r['on_time'] += 1
+        p = packets.setdefault(tid, [0, 0])
+        p[0] += int(s.get('packet_collected') or 0)
+        p[1] += int(s.get('packet_delivered') or 0)
+    for tid, (c, d) in packets.items():
+        if tid in task_done and c != d:
+            rows[task_runner[tid]]['mismatch'] += 1
 
-    if task_runner:
-        ids = list(task_runner)
-        packets = {}
-        for i in range(0, len(ids), 1000):
-            part = ids[i:i + 1000]
-            cur.execute(
-                'select task_id, status, scheduled_time, reached, packet_collected, packet_delivered '
-                'from task_locations where deletedAt is null and task_id in (%s)' % placeholders(len(part)),
-                part,
-            )
-            for s in cur.fetchall():
-                tid = int(s['task_id'])
-                r = rows[task_runner[tid]]
-                if (s.get('status') or '').strip().lower() in DONE:
-                    r['stops_done'] += 1
-                sched = hm_to_min(s.get('scheduled_time'))
-                if s.get('reached') and sched is not None:
-                    reached = s['reached'].hour * 60 + s['reached'].minute
-                    late = max(0, reached - sched)
-                    r['timed_stops'] += 1
-                    r['late_sum'] += late
-                    if reached <= sched + ON_TIME_MIN:
-                        r['on_time'] += 1
-                p = packets.setdefault(tid, [0, 0])
-                p[0] += int(s.get('packet_collected') or 0)
-                p[1] += int(s.get('packet_delivered') or 0)
-        for tid, (c, d) in packets.items():
-            if tid in task_done and c != d:
-                rows[task_runner[tid]]['mismatch'] += 1
-
+    # attendance days + tracked travel in one round trip (Old: two queries)
     try:
         cur.execute(
-            """select runner_id, count(distinct date) n from runner_attendance
+            """select 'att' k, runner_id, count(distinct date) n, null s, null a
+                 from runner_attendance
                 where customer_id = %s and deleted_at is null and clock_in_time is not null
-                  and date between %s and %s group by runner_id""",
-            (customer_id, d_from, d_to),
-        )
-        for a in cur.fetchall():
-            row(int(a['runner_id']))['days_worked'] = int(a['n'])
-    except Exception as e:  # noqa: BLE001 - table missing on an old DB
-        print('runner-performance attendance skipped:', repr(e))
-
-    try:
-        cur.execute(
-            """select runner_id, sum(straight_distance_m) s, sum(actual_distance_m) a, count(*) n
+                  and date between %s and %s group by runner_id
+               union all
+               select 'trv' k, runner_id, count(*) n, sum(straight_distance_m) s, sum(actual_distance_m) a
                  from runner_stop_travel
                 where client_id = %s and reached_at is not null and actual_distance_m is not null
-                  and date(reached_at) between %s and %s group by runner_id""",
-            (customer_id, d_from, d_to),
+                  and reached_at >= %s and reached_at < %s + interval 1 day group by runner_id""",
+            (customer_id, d_from, d_to, customer_id, d_from, d_to),
         )
         for t in cur.fetchall():
             r = row(int(t['runner_id']))
-            r['planned_m'] = float(t['s'] or 0) * ROAD_FACTOR
-            r['actual_m'] = float(t['a'] or 0)
-            r['tracked_legs'] = int(t['n'] or 0)
-    except Exception as e:  # noqa: BLE001
-        print('runner-performance travel skipped:', repr(e))
+            if t['k'] == 'att':
+                r['days_worked'] = int(t['n'])
+            else:
+                r['planned_m'] = float(t['s'] or 0) * ROAD_FACTOR
+                r['actual_m'] = float(t['a'] or 0)
+                r['tracked_legs'] = int(t['n'] or 0)
+    except Exception as e:  # noqa: BLE001 - table missing on an old DB
+        print('runner-performance attendance / travel skipped:', repr(e))
 
     out = []
     for r in rows.values():
@@ -180,13 +176,10 @@ def runner_performance():
         return jsonify({'success': False, 'message': 'from and to must be yyyy-mm-dd'}), 422
     if d_to < d_from or (d_to - d_from).days > 93:
         return jsonify({'success': False, 'message': 'Pick at most 93 days, from before to'}), 422
-    conn = None
     try:
-        conn = runner_db()
+        conn = db_pool.runner_conn()  # kept open (Old: runner_db() per request, ~1.3 s)
         return jsonify({'success': True, 'data': performance(conn, customer_id, d_from.isoformat(), d_to.isoformat())})
     except Exception as e:  # noqa: BLE001
         print('runner-performance failed:', repr(e))
+        db_pool.drop()
         return jsonify({'success': False, 'message': 'Could not build the report'}), 500
-    finally:
-        if conn:
-            conn.close()
