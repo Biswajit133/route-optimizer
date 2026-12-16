@@ -347,8 +347,10 @@ from dynamic_reallocation import bp as reallocation_bp
 from no_show_prediction import bp as no_show_bp
 from ondemand_assignment import bp as ondemand_bp
 from route_schedule_optimization import bp as schedule_bp
+from runner_task_assignment import bp as runner_assign_bp
+from runner_performance import bp as runner_performance_bp
 
-for blueprint in (delay_bp, reallocation_bp, no_show_bp, ondemand_bp, schedule_bp):
+for blueprint in (delay_bp, reallocation_bp, no_show_bp, ondemand_bp, schedule_bp, runner_assign_bp, runner_performance_bp):
     app.register_blueprint(blueprint)
 
 
