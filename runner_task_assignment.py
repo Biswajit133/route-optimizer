@@ -54,6 +54,7 @@ from datetime import datetime, timedelta, timezone, date as date_cls
 import jwt
 import pymysql
 from dotenv import load_dotenv
+import db_pool
 from flask import Blueprint, jsonify, request
 
 from runner_features import feature_off_response, feature_on
@@ -938,7 +939,7 @@ def runner_task_suggest():
 
     conn = None
     try:
-        conn = runner_db()
+        conn = db_pool.runner_conn()  # kept open (Old: runner_db() per request, ~1.3 s)
         if from_runner:
             cur = conn.cursor()
             cur.execute(
@@ -953,10 +954,8 @@ def runner_task_suggest():
         return jsonify({'success': True, 'data': data})
     except Exception as e:  # noqa: BLE001 - answer the popup, log for us
         print('runner-task-suggest failed:', repr(e))
+        db_pool.drop()
         return jsonify({'success': False, 'message': 'Could not work out suggestions'}), 500
-    finally:
-        if conn:
-            conn.close()
 
 
 @bp.route('/runner-day-check', methods=['POST'])
@@ -975,14 +974,12 @@ def runner_day_check():
         return jsonify({'success': False, 'message': 'date must be yyyy-mm-dd'}), 422
     conn = None
     try:
-        conn = runner_db()
+        conn = db_pool.runner_conn()  # kept open (Old: runner_db() per request, ~1.3 s)
         return jsonify({'success': True, 'data': day_check(conn, customer_id, day)})
     except Exception as e:  # noqa: BLE001
         print('runner-day-check failed:', repr(e))
+        db_pool.drop()
         return jsonify({'success': False, 'message': 'Could not check the day'}), 500
-    finally:
-        if conn:
-            conn.close()
 
 
 @bp.route('/runner-live-delays', methods=['POST'])
@@ -995,12 +992,10 @@ def runner_live_delays():
         return feature_off_response('runner_delay_alert_feature')
     conn = None
     try:
-        conn = runner_db()
+        conn = db_pool.runner_conn()  # kept open (Old: runner_db() per request, ~1.3 s)
         day = datetime.now(IST).strftime('%Y-%m-%d')
         return jsonify({'success': True, 'data': live_delays(conn, customer_id, day)})
     except Exception as e:  # noqa: BLE001
         print('runner-live-delays failed:', repr(e))
+        db_pool.drop()
         return jsonify({'success': False, 'message': 'Could not work out delays'}), 500
-    finally:
-        if conn:
-            conn.close()
