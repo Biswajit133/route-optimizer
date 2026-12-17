@@ -13,6 +13,9 @@ Per runner (the customer's runners with any task, attendance or travel in the ra
   planned_km    runner_stop_travel straight line x 1.3 (road estimate)
   actual_km     runner_stop_travel actual_distance_m (GPS path) - only legs the new app tracked
   mismatch      finished tasks where packets collected != packets delivered
+  cities        the runner's serving cities [{id, name}] (Add / Edit Runner), for the
+                city filter and the By city tab; on_time and late_sum are the raw
+                counts behind on_time_pct / avg_late_min so cities add up exactly
 
 The numbers fill only as runners use the app (Reached times, tracking). Nothing is written.
 """
@@ -34,10 +37,23 @@ ON_TIME_MIN = 15
 DONE = ('completed', 'collected', 'delivered')
 
 
+def serving_cities(r):
+    """The runner's serving cities as [{id, name}], from runners.serving_city_id
+    ("5,6,") and service_city_name ("Kolkata,Howrah,"), paired by position."""
+    ids = [x.strip().replace('null', '') for x in str(r.get('serving_city_id') or '').split(',')]
+    names = [x.strip() for x in str(r.get('service_city_name') or '').split(',')]
+    out, seen = [], set()
+    for i, cid in enumerate(ids):
+        if cid.isdigit() and int(cid) > 0 and int(cid) not in seen:
+            seen.add(int(cid))
+            out.append({'id': int(cid), 'name': (names[i] if i < len(names) else '') or 'City #%s' % cid})
+    return out
+
+
 def performance(conn, customer_id, d_from, d_to):
     cur = conn.cursor()
     cur.execute(
-        """select id, runner_code, first_name, last_name, status
+        """select id, runner_code, first_name, last_name, status, serving_city_id, service_city_name
              from runners where client_id = %s and deletedAt is null""",
         (customer_id,),
     )
@@ -51,6 +67,7 @@ def performance(conn, customer_id, d_from, d_to):
             rows[rid] = {
                 'runner_id': rid, 'name': runner_name(r) if r else 'Runner #%s' % rid,
                 'code': r.get('runner_code'), 'active': (r.get('status') or 'Active') == 'Active',
+                'cities': serving_cities(r),
                 'days_worked': 0, 'task_days': set(), 'tasks': 0, 'tasks_done': 0, 'stops_done': 0,
                 'timed_stops': 0, 'on_time': 0, 'late_sum': 0.0, 'planned_m': 0.0, 'actual_m': 0.0,
                 'tracked_legs': 0, 'mismatch': 0,
@@ -135,6 +152,7 @@ def performance(conn, customer_id, d_from, d_to):
         actual_km = round(r['actual_m'] / 1000.0, 1) if r['tracked_legs'] else None
         out.append({
             'runner_id': r['runner_id'], 'name': r['name'], 'code': r['code'], 'active': r['active'],
+            'cities': r['cities'], 'on_time': r['on_time'], 'late_sum': round(r['late_sum']),
             'days_worked': days, 'days_from': 'attendance' if r['days_worked'] else 'tasks',
             'tasks': r['tasks'], 'tasks_done': r['tasks_done'], 'stops_done': r['stops_done'],
             'timed_stops': r['timed_stops'],
