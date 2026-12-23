@@ -89,6 +89,7 @@ PyJWT` on top of app.py's requirements.
 import math
 import os
 import sys
+import time
 
 import joblib
 import jwt
@@ -115,6 +116,9 @@ MAPS_TIMEOUT_SECONDS = 6
 
 FIREBASE_LOCATIONS = "https://hsc-phlebotomist-app-default-rtdb.firebaseio.com/phlebo_locations"
 FIREBASE_TIMEOUT_SECONDS = 5
+# App sends location every ~10 sec while tracking is on. Older than this means
+# the app is off, so don't treat it as a live position.
+LOCATION_MAX_AGE_MINUTES = 30
 
 # A slot ending further out than this has time to resolve itself and isn't worth
 # checking yet. There is deliberately no bound on the other side: a visit whose
@@ -379,6 +383,16 @@ def fetch_todays_open_visits(conn, customer_id, city_id=None, state_id=None, slo
         return cur.fetchall()
 
 
+def is_fresh_location(loc):
+    """True if the app wrote this row in the last LOCATION_MAX_AGE_MINUTES.
+    timestamp is epoch ms, so server timezone does not matter."""
+    try:
+        written_at = float(loc.get('timestamp')) / 1000
+    except (TypeError, ValueError):
+        return False
+    return time.time() - written_at <= LOCATION_MAX_AGE_MINUTES * 60
+
+
 def fetch_phlebo_locations(customer_id):
     """Live phlebo positions from the same Firebase path the phlebo app writes to."""
     try:
@@ -393,7 +407,7 @@ def fetch_phlebo_locations(customer_id):
 
     locations = {}
     for phlebo_id, loc in payload.items():
-        if not isinstance(loc, dict):
+        if not isinstance(loc, dict) or not is_fresh_location(loc):
             continue
         # Written as latitude/longitude on some paths and lat/lng on others.
         lat = loc.get('latitude', loc.get('lat'))

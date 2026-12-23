@@ -84,6 +84,7 @@ services in this repo).
 import math
 import json
 import os
+import time
 from datetime import datetime, timedelta
 
 import jwt
@@ -116,6 +117,9 @@ MAPS_BLOCK = 10
 
 FIREBASE_LOCATIONS = "https://hsc-phlebotomist-app-default-rtdb.firebaseio.com/phlebo_locations"
 FIREBASE_TIMEOUT_SECONDS = 5
+# App sends location every ~10 sec while tracking is on. Older than this means
+# the app is off, so don't treat it as a live position.
+LOCATION_MAX_AGE_MINUTES = 30
 
 # --- scheduling ------------------------------------------------------------
 
@@ -934,6 +938,16 @@ def reached_times(conn, visit_ids):
         return {int(r['visit_id']): r['reached_at'] for r in cur.fetchall()}
 
 
+def is_fresh_location(loc):
+    """True if the app wrote this row in the last LOCATION_MAX_AGE_MINUTES.
+    timestamp is epoch ms, so server timezone does not matter."""
+    try:
+        written_at = float(loc.get('timestamp')) / 1000
+    except (TypeError, ValueError):
+        return False
+    return time.time() - written_at <= LOCATION_MAX_AGE_MINUTES * 60
+
+
 def live_locations(customer_id):
     """Where every phlebo actually is, from the path the phlebo app writes to."""
     try:
@@ -948,7 +962,7 @@ def live_locations(customer_id):
 
     locations = {}
     for phlebo_id, loc in payload.items():
-        if not isinstance(loc, dict):
+        if not isinstance(loc, dict) or not is_fresh_location(loc):
             continue
         point = coerce_point(loc.get('latitude', loc.get('lat')),
                              loc.get('longitude', loc.get('lng')))

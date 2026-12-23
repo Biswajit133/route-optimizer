@@ -10,4 +10,4 @@ numpy
 scipy
 requests
 joblib
-scikit-learn
+scikit-learn==1.9.0
